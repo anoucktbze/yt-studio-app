@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 
 const B = {
   cream: "#F5EDD6", gold: "#C4A97D", navy: "#1E2744",
@@ -12,6 +12,13 @@ const CONTEXT = {
   target: "coachs, formateurs, infopreneurs 8–30k€/mois",
   style: "directe, sincère, cash — femme qui dit ce qu'elle pense sans filtre",
   proof: "+3M€ closés sur 3 ans", cta: "Calcule combien tu perds → [AUDIT GRATUIT]",
+};
+
+// ── LocalStorage helpers ──
+const LS = {
+  get: (k, fallback = null) => { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : fallback; } catch { return fallback; } },
+  set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  del: (k) => { try { localStorage.removeItem(k); } catch {} },
 };
 
 async function ai(system, prompt, maxTokens = 1000) {
@@ -36,9 +43,9 @@ async function ytFetch(endpoint, apiKey) {
 }
 
 const Spin = ({ label = "Chargement..." }) => (
-  <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12, padding: 48 }}>
-    <div style={{ width: 36, height: 36, border: `2px solid ${B.border}`, borderTop: `2px solid ${B.gold}`, borderRadius: "50%", animation: "spin 0.7s linear infinite" }} />
-    <span style={{ color: B.muted, fontSize: 11, fontFamily: "monospace", letterSpacing: 2 }}>{label}</span>
+  <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "12px 18px", background: "rgba(196,169,125,0.06)", border: `1px solid rgba(196,169,125,0.2)`, borderRadius: 10, marginBottom: 16 }}>
+    <div style={{ width: 18, height: 18, border: `2px solid ${B.border}`, borderTop: `2px solid ${B.gold}`, borderRadius: "50%", animation: "spin 0.7s linear infinite", flexShrink: 0 }} />
+    <span style={{ color: B.gold, fontSize: 12, fontFamily: "monospace", letterSpacing: 1 }}>{label}</span>
     <style>{`@keyframes spin{to{transform:rotate(360deg)}}`}</style>
   </div>
 );
@@ -167,23 +174,23 @@ const DAYS = ["Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim"];
 const MONTHS = ["Jan", "Fév", "Mar", "Avr", "Mai", "Jun", "Jul", "Aoû", "Sep", "Oct", "Nov", "Déc"];
 
 export default function App() {
+  // ── Load saved state from localStorage ──
   const [tab, setTab] = useState("setup");
-  const [keys, setKeys] = useState({ apiKey: "", clientId: "", clientSecret: "" });
+  const [keys, setKeys] = useState(() => LS.get("yt_keys", { apiKey: "", clientId: "", clientSecret: "" }));
   const [connected, setConnected] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [loadingLabel, setLoadingLabel] = useState("");
+  const [loadingSections, setLoadingSections] = useState({}); // per-section loading
   const [error, setError] = useState("");
 
-  const [videos, setVideos] = useState([]);
-  const [channelStats, setChannelStats] = useState(null);
-  const [kpiData, setKpiData] = useState(null);
+  const [videos, setVideos] = useState(() => LS.get("yt_videos", []));
+  const [channelStats, setChannelStats] = useState(() => LS.get("yt_channel", null));
+  const [kpiData, setKpiData] = useState(() => LS.get("yt_kpi", null));
   const [stratData, setStratData] = useState(null);
 
   // IA Créatrice
-  const [creatorData, setCreatorData] = useState(null);
+  const [creatorData, setCreatorData] = useState(() => LS.get("yt_creator", null));
   const [selectedSubject, setSelectedSubject] = useState(null);
   const [fullScript, setFullScript] = useState(null);
-  const [calendarData, setCalendarData] = useState(null);
+  const [calendarData, setCalendarData] = useState(() => LS.get("yt_calendar", null));
   const [creatorTab, setCreatorTab] = useState("sujets");
 
   // Studio
@@ -204,32 +211,51 @@ export default function App() {
   const [shortsInput, setShortsInput] = useState("");
   const [shortsResult, setShortsResult] = useState(null);
 
+  // Auto-reconnect if keys + cached data exist
+  useEffect(() => {
+    if (keys.apiKey && channelStats) { setConnected(true); setTab("creator"); }
+  }, []);
+
+  // Save keys whenever they change
+  useEffect(() => { if (keys.apiKey) LS.set("yt_keys", keys); }, [keys]);
+
+  const setSectionLoading = (section, val) => setLoadingSections(p => ({ ...p, [section]: val }));
+  const loading = Object.values(loadingSections).some(Boolean);
+  const loadingLabel = Object.entries(loadingSections).find(([, v]) => v)?.[0] || "";
+
   const connect = async () => {
     if (!keys.apiKey) { setError("Entre ta YouTube Data API Key"); return; }
-    setLoading(true); setLoadingLabel("Connexion à ta chaîne..."); setError("");
+    setSectionLoading("Connexion à ta chaîne YouTube...", true); setError("");
     try {
       const ch = await ytFetch(`channels?part=snippet,statistics&forHandle=anouck_tbze`, keys.apiKey);
       if (ch.error) throw new Error(ch.error.message);
       const channel = ch.items?.[0];
-      if (channel) setChannelStats({ title: channel.snippet.title, subs: channel.statistics.subscriberCount, views: channel.statistics.viewCount, videos: channel.statistics.videoCount, thumb: channel.snippet.thumbnails?.default?.url });
-      const pl = await ytFetch(`search?part=snippet&channelId=${channel?.id || ""}&maxResults=20&order=date&type=video`, keys.apiKey);
+      if (channel) {
+        const stats = { title: channel.snippet.title, subs: channel.statistics.subscriberCount, views: channel.statistics.viewCount, videos: channel.statistics.videoCount, thumb: channel.snippet.thumbnails?.default?.url, id: channel.id };
+        setChannelStats(stats); LS.set("yt_channel", stats);
+      }
+      // Fetch videos list + stats in parallel
+      const [pl] = await Promise.all([
+        ytFetch(`search?part=snippet&channelId=${channel?.id || ""}&maxResults=20&order=date&type=video`, keys.apiKey),
+      ]);
       if (pl.items) {
         const vids = pl.items.map(v => ({ id: v.id.videoId, title: v.snippet.title, date: v.snippet.publishedAt?.split("T")[0], thumb: v.snippet.thumbnails?.medium?.url, description: v.snippet.description }));
         const ids = vids.map(v => v.id).filter(Boolean).join(",");
         if (ids) {
-          const stats = await ytFetch(`videos?part=statistics,contentDetails&id=${ids}`, keys.apiKey);
-          const sm = {}; stats.items?.forEach(s => { sm[s.id] = { views: s.statistics.viewCount, likes: s.statistics.likeCount, comments: s.statistics.commentCount, duration: s.contentDetails.duration }; });
-          setVideos(vids.map(v => ({ ...v, ...(sm[v.id] || {}) })));
+          const statsRes = await ytFetch(`videos?part=statistics,contentDetails&id=${ids}`, keys.apiKey);
+          const sm = {}; statsRes.items?.forEach(s => { sm[s.id] = { views: s.statistics.viewCount, likes: s.statistics.likeCount, comments: s.statistics.commentCount, duration: s.contentDetails.duration }; });
+          const enriched = vids.map(v => ({ ...v, ...(sm[v.id] || {}) }));
+          setVideos(enriched); LS.set("yt_videos", enriched);
         }
       }
       setConnected(true); setTab("creator");
     } catch (e) { setError("Erreur: " + e.message); }
-    setLoading(false);
+    setSectionLoading("Connexion à ta chaîne YouTube...", false);
   };
 
   // ── IA CRÉATRICE — Analyse + Sujets ──
   const runCreator = async () => {
-    setLoading(true); setLoadingLabel("Analyse de ta chaîne + détection des tendances...");
+    setSectionLoading("Analyse de ta chaîne + détection des tendances...", true);
     const videoList = videos.slice(0, 15).map(v => `"${v.title}" | ${v.views || 0} vues | ${v.likes || 0} likes`).join("\n");
     const d = await ai(
       `Tu es le meilleur directeur éditorial YouTube au monde. Tu travailles pour ${CONTEXT.name} (${CONTEXT.brand}). Audience : ${CONTEXT.target}. Style : ${CONTEXT.style}. Preuve : ${CONTEXT.proof}.`,
@@ -278,16 +304,16 @@ JSON :
 }`,
       1000
     );
-    setCreatorData(d);
+    setCreatorData(d); LS.set("yt_creator", d);
     setCreatorTab("sujets");
-    setLoading(false);
+    setSectionLoading("Analyse de ta chaîne + détection des tendances...", false);
   };
 
   // ── SCRIPT COMPLET AVEC INDICATIONS DE TOURNAGE ──
   const runFullScript = async (sujet) => {
     setSelectedSubject(sujet);
     setFullScript(null);
-    setLoading(true); setLoadingLabel(`Script complet : "${sujet.titre}"...`);
+    setSectionLoading(`Script : "${sujet.titre.substring(0, 30)}..."`, true);
     const d = await ai(
       `Tu es le meilleur ghostwriter YouTube au monde. Tu écris pour ${CONTEXT.name}. Voix : ${CONTEXT.style}. Preuve : ${CONTEXT.proof}. CTA : ${CONTEXT.cta}. Tu dois aussi donner des indications de tournage précises comme un réalisateur.`,
       `Écris le script complet de cette vidéo avec toutes les indications de tournage.
@@ -364,14 +390,13 @@ JSON :
 }`,
       1000
     );
-    setFullScript(d);
-    setCreatorTab("script");
-    setLoading(false);
+    setFullScript(d); setCreatorTab("script");
+    setSectionLoading(`Script : "${sujet.titre.substring(0, 30)}..."`, false);
   };
 
   // ── CALENDRIER ÉDITORIAL ──
   const runCalendar = async () => {
-    setLoading(true); setLoadingLabel("Génération du plan éditorial 30 jours...");
+    setSectionLoading("Génération du plan éditorial 30 jours...", true);
     const sujets = creatorData?.sujets?.map(s => `"${s.titre}" (${s.format})`).join(", ") || "";
     const d = await ai(
       `Expert éditorial YouTube. Pour ${CONTEXT.name}. Cadence cible : 1 podcast/semaine + 1 vidéo/semaine.`,
@@ -397,13 +422,12 @@ JSON :
   "kpi_cibles": { "vues_mois": "objectif réaliste", "nouveaux_abonnes": "objectif", "leads_audit": "objectif" }
 }`
     );
-    setCalendarData(d);
-    setCreatorTab("calendrier");
-    setLoading(false);
+    setCalendarData(d); LS.set("yt_calendar", d); setCreatorTab("calendrier");
+    setSectionLoading("Génération du plan éditorial 30 jours...", false);
   };
 
   const runKpi = async () => {
-    setLoading(true); setLoadingLabel("Analyse KPI de tes vidéos...");
+    setSectionLoading("Analyse KPI de tes vidéos...", true);
     const videoList = videos.slice(0, 10).map(v => `"${v.title}" | ${v.views || 0} vues | ${v.likes || 0} likes | ${v.comments || 0} commentaires`).join("\n");
     const d = await ai(
       `Expert YouTube analytics. Pour ${CONTEXT.name}. Audience : ${CONTEXT.target}.`,
@@ -431,14 +455,13 @@ JSON :
   }
 }`
     );
-    setKpiData(d);
-    setTab("kpi");
-    setLoading(false);
+    setKpiData(d); LS.set("yt_kpi", d); setTab("kpi");
+    setSectionLoading("Analyse KPI de tes vidéos...", false);
   };
 
   const runStudio = async () => {
     if (!topic.trim()) return;
-    setLoading(true); setLoadingLabel("Génération vidéo complète..."); setStudioResult(null);
+    setSectionLoading("Génération vidéo complète...", true); setStudioResult(null);
     const d = await ai(
       `Meilleur ghostwriter YouTube. Pour ${CONTEXT.name}. Voix : ${CONTEXT.style}. CTA : ${CONTEXT.cta}.`,
       `Vidéo : "${topic}". Angle : "${angle || "meilleur"}". Format : ${format}.
@@ -452,12 +475,12 @@ JSON :
 }`
     );
     setStudioResult(d); setStudioTab("titres");
-    setLoading(false);
+    setSectionLoading("Génération vidéo complète...", false);
   };
 
   const runShorts = async () => {
     if (!shortsInput.trim()) return;
-    setLoading(true); setLoadingLabel("Repurposing..."); setShortsResult(null);
+    setSectionLoading("Repurposing...", true); setShortsResult(null);
     const d = await ai(
       `Expert repurposing. Pour ${CONTEXT.name}. Voix : ${CONTEXT.style}.`,
       `Repurpose : "${shortsInput}"
@@ -470,7 +493,7 @@ JSON :
 }`
     );
     setShortsResult(d);
-    setLoading(false);
+    setSectionLoading("Repurposing...", false);
   };
 
   const onPhoto = e => {
@@ -519,7 +542,7 @@ JSON :
         {loading && <Spin label={loadingLabel} />}
 
         {/* ═══ SETUP ═══ */}
-        {tab === "setup" && !loading && (
+        {tab === "setup" && (
           <div>
             <h2 style={{ fontFamily: "'Playfair Display',serif", color: B.cream, marginBottom: 6, fontSize: 22 }}>Connexion YouTube</h2>
             <p style={{ color: B.muted, fontSize: 13, marginBottom: 24 }}>Connecte ta chaîne pour activer toutes les fonctionnalités IA.</p>
@@ -533,15 +556,21 @@ JSON :
               ))}
               <button onClick={connect} disabled={!keys.apiKey || loading}
                 style={{ width: "100%", background: `rgba(196,169,125,0.15)`, color: B.gold, border: `1px solid ${B.gold}`, borderRadius: 10, padding: 14, fontWeight: 700, fontSize: 13, cursor: "pointer", fontFamily: "monospace", letterSpacing: 1, textTransform: "uppercase" }}>
-                ⚡ Connecter ma chaîne
+                {loading ? "⏳ Connexion..." : connected ? "🔄 Reconnecter" : "⚡ Connecter ma chaîne"}
               </button>
-              <p style={{ color: B.muted, fontSize: 11, marginTop: 10, fontFamily: "monospace", textAlign: "center" }}>🔒 Clés stockées localement — jamais envoyées</p>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 10 }}>
+                <p style={{ color: B.muted, fontSize: 11, fontFamily: "monospace", margin: 0 }}>🔒 Clés sauvegardées dans ton navigateur</p>
+                {connected && <button onClick={() => { ["yt_keys","yt_videos","yt_channel","yt_kpi","yt_creator","yt_calendar"].forEach(k => LS.del(k)); setConnected(false); setVideos([]); setChannelStats(null); setKpiData(null); setCreatorData(null); setCalendarData(null); setKeys({ apiKey: "", clientId: "", clientSecret: "" }); }}
+                  style={{ background: "transparent", color: B.red, border: `1px solid ${B.red}44`, borderRadius: 6, padding: "3px 10px", cursor: "pointer", fontSize: 10, fontFamily: "monospace" }}>
+                  🗑 Vider le cache
+                </button>}
+              </div>
             </div>
           </div>
         )}
 
         {/* ═══ IA CRÉATRICE ═══ */}
-        {tab === "creator" && !loading && (
+        {tab === "creator" && (
           <div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 20 }}>
               <div>
@@ -562,7 +591,7 @@ JSON :
               </div>
             </div>
 
-            {!creatorData && !loading && (
+            {!creatorData && (
               <div style={{ textAlign: "center", padding: "60px 0", border: `2px dashed ${B.border}`, borderRadius: 16 }}>
                 <div style={{ fontSize: 48, marginBottom: 16 }}>🧠</div>
                 <p style={{ color: B.muted, fontSize: 14, marginBottom: 8 }}>L'IA va analyser tes {videos.length} vidéos</p>
@@ -880,7 +909,7 @@ JSON :
         )}
 
         {/* ═══ DASHBOARD ═══ */}
-        {tab === "dashboard" && !loading && (
+        {tab === "dashboard" && (
           <div>
             <h2 style={{ fontFamily: "'Playfair Display',serif", color: B.cream, marginBottom: 20, fontSize: 22 }}>Dashboard</h2>
             {channelStats && (
@@ -912,7 +941,7 @@ JSON :
         )}
 
         {/* ═══ KPI ═══ */}
-        {tab === "kpi" && !loading && (
+        {tab === "kpi" && (
           <div>
             <h2 style={{ fontFamily: "'Playfair Display',serif", color: B.cream, marginBottom: 16, fontSize: 22 }}>KPI & Notes /10</h2>
             {!kpiData ? (
@@ -978,7 +1007,7 @@ JSON :
         )}
 
         {/* ═══ STUDIO ═══ */}
-        {tab === "studio" && !loading && (
+        {tab === "studio" && (
           <div>
             <h2 style={{ fontFamily: "'Playfair Display',serif", color: B.cream, marginBottom: 6, fontSize: 22 }}>Studio — Vidéo complète</h2>
             <div style={{ background: B.surface, border: `1px solid ${B.border}`, borderRadius: 12, padding: 20, marginBottom: 18 }}>
@@ -1040,7 +1069,7 @@ JSON :
         )}
 
         {/* ═══ THUMBNAIL ═══ */}
-        {tab === "thumbnail" && !loading && (
+        {tab === "thumbnail" && (
           <div>
             <h2 style={{ fontFamily: "'Playfair Display',serif", color: B.cream, marginBottom: 16, fontSize: 22 }}>Éditeur de miniatures</h2>
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 20 }}>
@@ -1080,7 +1109,7 @@ JSON :
         )}
 
         {/* ═══ SHORTS ═══ */}
-        {tab === "shorts" && !loading && (
+        {tab === "shorts" && (
           <div>
             <h2 style={{ fontFamily: "'Playfair Display',serif", color: B.cream, marginBottom: 6, fontSize: 22 }}>Repurpose — Formats courts</h2>
             <div style={{ background: B.surface, border: `1px solid ${B.border}`, borderRadius: 12, padding: 20, marginBottom: 18 }}>
